@@ -2,30 +2,48 @@
  * Tdarr classic plugin: Intel QSV -> MKV + 8-bit HEVC, capped at maxWidth x maxHeight.
  *
  * Rules:
- *  - already HEVC + MKV + within size cap -> skipped
- *  - HEVC (not MKV) within size cap       -> lossless remux to MKV (-c copy)
- *  - anything else                        -> 8-bit QSV HEVC encode into MKV
+ *  - already HEVC (any resolution/container) -> skipped
+ *  - video bitrate already <= minKbps         -> skipped (re-encode would only grow it)
+ *  - anything else                             -> 8-bit QSV HEVC encode into MKV (downscaled to fit maxWidth x maxHeight)
+ *  - rate control: bitrate-targeted VBR derived from the source bitrate (bitrateRatio > 0),
+ *    or fixed-quality ICQ (bitrateRatio = 0 or source bitrate unknown)
  *  - audio, subtitles, attachments are always stream-copied
  *    (only mov_text subs are converted to srt, since MKV cannot hold them)
  */
 const details = () => ({
     id: 'Tdarr_Plugin_local_QSV_HEVC_MKV_720p',
     Stage: 'Pre-processing',
-    Name: 'Intel QSV: MKV + 8-bit HEVC + max 720p',
+    Name: 'Intel QSV: MKV + 8-bit HEVC + max 720p (Skip HEVC)',
     Type: 'Video',
     Operation: 'Transcode',
-    Description: 'Converts to MKV/8-bit HEVC with Intel QSV, downscales to fit 1280x720, copies audio/subs. '
-        + 'Files already HEVC+MKV within the cap are skipped.\n\n',
-    Version: '2.02',
+    Description: 'Skips files already encoded in HEVC. Converts non-HEVC video to MKV/8-bit HEVC with Intel QSV, '
+        + 'downscales to fit 1280x720, targets a bitrate derived from the source so output cannot balloon, '
+        + 'and copies audio/subs.\n\n',
+    Version: '2.04',
     Tags: 'pre-processing,ffmpeg,video only,h265,intel qsv,configurable',
 
     Inputs: [
+        {
+            name: 'bitrateRatio',
+            type: 'number',
+            defaultValue: 0.6,
+            inputUI: { type: 'text' },
+            tooltip: 'Target video bitrate = source bitrate x codec efficiency x (pixel ratio)^0.75 x this. '
+                + '0 = ignore and use ICQ globalQuality instead. Lower = smaller files.',
+        },
+        {
+            name: 'minKbps',
+            type: 'number',
+            defaultValue: 400,
+            inputUI: { type: 'text' },
+            tooltip: 'Skip files whose video bitrate is already at/below this (kbps). Also the floor for the computed target.',
+        },
         {
             name: 'globalQuality',
             type: 'number',
             defaultValue: 23,
             inputUI: { type: 'text' },
-            tooltip: 'Global quality (ICQ, 1-51, higher = smaller/lower bitrate). Default 23.',
+            tooltip: 'ICQ quality (1-51, higher = smaller). Only used when bitrateRatio is 0 or the source bitrate is unknown. Default 23.',
         },
         {
             name: 'ffmpegPreset',
@@ -110,6 +128,27 @@ const loadInputs = (inputs) => {
 const HW_DECODE_ANY_DEPTH = ['hevc', 'vp9', 'av1'];
 const HW_DECODE_8BIT_ONLY = ['h264', 'mpeg2video'];
 
+/** Rough bitrate HEVC needs for equal quality, relative to the source codec. */
+const CODEC_EFFICIENCY = {
+    h264: 0.6, mpeg2video: 0.35, mpeg4: 0.45, vc1: 0.55, vp9: 0.9, av1: 1.0,
+};
+
+/**
+ * Best-effort video bitrate in bps.
+ * Order: stream tag -> container total minus known audio -> 0 (unknown).
+ */
+const videoBitrate = (file, streams, video) => {
+    const streamBr = toNum(video.bit_rate, 0);
+    if (streamBr > 0) return streamBr;
+    const fmt = (file.ffProbeData && file.ffProbeData.format) || {};
+    const total = toNum(fmt.bit_rate, 0) || toNum(file.bit_rate, 0);
+    if (total <= 0) return 0;
+    const audio = streams
+        .filter((s) => s.codec_type === 'audio')
+        .reduce((sum, s) => sum + toNum(s.bit_rate, 0), 0);
+    return Math.max(total - audio, total * 0.7);
+};
+
 const plugin = (file, librarySettings, inputs, otherArguments) => {
     inputs = loadInputs(inputs);
 
@@ -136,24 +175,25 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const bframe = toNum(inputs.bframe, 3);
     const maxH = toNum(inputs.maxHeight, 720);
     const maxW = toNum(inputs.maxWidth, 1280);
+    const bitrateRatio = toNum(inputs.bitrateRatio, 0.6);
+    const minKbps = toNum(inputs.minKbps, 400);
 
-    const isMkv = String(file.container).toLowerCase() === 'mkv';
-    const isHevc = video.codec_name === 'hevc';
-
+    const codec = String(video.codec_name).toLowerCase();
     const w = toNum(video.width, 0);
     const h = toNum(video.height, 0);
+
+    response.infoLog += `Source: ${video.codec_name} ${w}x${h}, container ${file.container}\n`;
+
+    // Skip all HEVC files regardless of resolution or container.
+    if (codec === 'hevc') {
+        response.infoLog += 'Already HEVC, skipping.\n';
+        return response;
+    }
+
     const ratio = w > 0 && h > 0 ? Math.min(maxW / w, maxH / h) : 1;
     const needScale = ratio < 1;
     const outW = needScale ? even(w * ratio) : w;
     const outH = needScale ? even(h * ratio) : h;
-
-    response.infoLog += `Source: ${video.codec_name} ${w}x${h}, container ${file.container}\n`;
-
-    // Already HEVC + MKV + within cap -> leave alone.
-    if (isHevc && isMkv && !needScale) {
-        response.infoLog += 'Already HEVC/MKV within size cap, skipping.\n';
-        return response;
-    }
 
     // Shared mapping: first real video, all audio/subs/attachments; drops data streams & cover-art video.
     const map = '-map 0:V:0 -map 0:a? -map 0:s? -map 0:t?';
@@ -165,20 +205,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         .join(' ');
     const tail = `${subFix} -max_muxing_queue_size 9999`.trim();
 
-    // Remux only: HEVC in non-MKV container within cap.
-    if (isHevc && !needScale) {
-        response.preset = `<io> ${map} -c copy ${tail}`;
-        response.infoLog += 'HEVC within cap, remuxing to MKV (no re-encode).\n';
-        response.processFile = true;
-        return response;
-    }
-
     // Encode path: always 8-bit (main profile / nv12).
     const src10 = toNum(video.bits_per_raw_sample, 8) >= 10 || /10(le|be)/.test(video.pix_fmt || '');
     const is420 = /420/.test(video.pix_fmt || '');
     const hwDecode = is420 && (
-        HW_DECODE_ANY_DEPTH.includes(video.codec_name)
-        || (HW_DECODE_8BIT_ONLY.includes(video.codec_name) && !src10)
+        HW_DECODE_ANY_DEPTH.includes(codec)
+        || (HW_DECODE_8BIT_ONLY.includes(codec) && !src10)
     );
 
     let pre;
@@ -198,7 +230,29 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         vf = `-vf ${f.join(',')}`;
     }
 
-    const enc = `-c:v hevc_qsv -preset ${inputs.ffmpegPreset} -global_quality ${quality}`
+    // Rate control: source-derived VBR target when possible, else fixed-quality ICQ.
+    const srcBr = videoBitrate(file, streams, video);
+    let rate;
+    let rateLog;
+    if (bitrateRatio > 0 && srcBr > 0) {
+        if (srcBr / 1000 <= minKbps) {
+            response.infoLog += `Source video ~${Math.round(srcBr / 1000)} kbps <= ${minKbps} kbps, skipping.\n`;
+            return response;
+        }
+        const eff = CODEC_EFFICIENCY[codec] || 0.6;
+        const pixelRatio = w > 0 && h > 0 ? (outW * outH) / (w * h) : 1;
+        const targetK = Math.max(
+            minKbps,
+            Math.round((srcBr * eff * Math.pow(pixelRatio, 0.75) * bitrateRatio) / 1000),
+        );
+        rate = `-b:v ${targetK}k -maxrate ${Math.round(targetK * 1.5)}k -bufsize ${targetK * 3}k`;
+        rateLog = `VBR target ${targetK} kbps (source ~${Math.round(srcBr / 1000)} kbps)`;
+    } else {
+        rate = `-global_quality ${quality}`;
+        rateLog = `ICQ ${quality}${bitrateRatio > 0 ? ' (source bitrate unknown)' : ''}`;
+    }
+
+    const enc = `-c:v hevc_qsv -preset ${inputs.ffmpegPreset} ${rate}`
         + ' -extbrc 1 -look_ahead 1 -look_ahead_depth 32 -refs 6'
         + ` -bf ${bframe} -b_strategy 1 -profile:v main -a53cc 0`;
 
@@ -206,7 +260,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
 
     response.infoLog += `Decode: ${hwDecode ? 'hardware' : 'software'}; `
         + `${needScale ? `scale to ${outW}x${outH}` : 'no scale'}; `
-        + `8-bit; CQ ${quality}\n`;
+        + `8-bit; ${rateLog}\n`;
     response.processFile = true;
     return response;
 };
